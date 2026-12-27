@@ -1,0 +1,334 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function mainAdmin() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active == true
+        && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'main';
+    }
+
+    function thirdSlotPath() {
+      return /databases/$(database)/documents/adminSlots/third;
+    }
+
+    function thirdControlPath() {
+      return /databases/$(database)/documents/adminSlotControl/third;
+    }
+
+    function adminLogPath(logId) {
+      return /databases/$(database)/documents/adminLog/$(logId);
+    }
+
+    function thirdAdmin() {
+      return signedIn()
+        && exists(thirdSlotPath())
+        && get(thirdSlotPath()).data.uid == request.auth.uid;
+    }
+
+    function adminUser() {
+      return mainAdmin() || thirdAdmin();
+    }
+
+    function recentlyAuthenticatedMainAdmin() {
+      return mainAdmin()
+        && request.auth.token.auth_time is int
+        && request.time.toMillis() < (request.auth.token.auth_time + 300) * 1000;
+    }
+
+    function ownFamily(uid) {
+      return signedIn()
+        && request.auth.uid == uid
+        && exists(/databases/$(database)/documents/families/$(uid));
+    }
+
+    function validFamily() {
+      return request.resource.data.keys().hasOnly([
+          'familyId', 'family', 'name', 'house', 'people', 'count',
+          'phone', 'username', 'email', 'familyServices'
+        ])
+        && request.resource.data.keys().hasAll([
+          'familyId', 'family', 'name', 'house', 'people', 'count',
+          'phone', 'username', 'email', 'familyServices'
+        ])
+        && request.resource.data.familyServices is list;
+    }
+
+    function validService() {
+      return request.resource.data.keys().hasOnly(['name', 'profession', 'phone'])
+        && request.resource.data.keys().hasAll(['name', 'profession', 'phone'])
+        && request.resource.data.name is string
+        && request.resource.data.profession is string
+        && request.resource.data.phone is string;
+    }
+
+    function validEmergencyNumber() {
+      return request.resource.data.keys().hasOnly(['nameEn', 'nameMl', 'phone'])
+        && request.resource.data.keys().hasAll(['nameEn', 'phone'])
+        && request.resource.data.nameEn is string
+        && request.resource.data.nameEn.size() > 0
+        && request.resource.data.nameEn.size() <= 100
+        && (!request.resource.data.keys().hasAny(['nameMl'])
+          || (request.resource.data.nameMl is string
+            && request.resource.data.nameMl.size() > 0
+            && request.resource.data.nameMl.size() <= 100))
+        && request.resource.data.phone is string
+        && request.resource.data.phone.matches('^[+0-9() .-]{3,25}$')
+        && request.resource.data.phone.matches('.*[0-9].*');
+    }
+
+    function validPayment(month) {
+      return request.resource.data.keys().hasOnly(['month', 'status'])
+        && request.resource.data.keys().hasAll(['month', 'status'])
+        && request.resource.data.month == month
+        && request.resource.data.status in ['Paid', 'Pending'];
+    }
+
+    function validPaymentNote(month) {
+      return request.resource.data.keys().hasOnly(['month', 'note'])
+        && request.resource.data.keys().hasAll(['month', 'note'])
+        && request.resource.data.month == month
+        && request.resource.data.note is string
+        && request.resource.data.note.size() <= 160;
+    }
+
+    function validPaymentSettings() {
+      return request.resource.data.keys().hasOnly([
+          'whatsappNumber', 'mobileNumber', 'upiId', 'amount', 'qrImage'
+        ])
+        && request.resource.data.keys().hasAll([
+          'whatsappNumber', 'mobileNumber', 'upiId', 'amount', 'qrImage'
+        ])
+        && request.resource.data.whatsappNumber is string
+        && request.resource.data.whatsappNumber.size() > 0
+        && request.resource.data.whatsappNumber.size() <= 40
+        && request.resource.data.mobileNumber is string
+        && request.resource.data.mobileNumber.size() > 0
+        && request.resource.data.mobileNumber.size() <= 40
+        && request.resource.data.upiId is string
+        && request.resource.data.upiId.size() > 0
+        && request.resource.data.upiId.size() <= 128
+        && request.resource.data.amount is number
+        && request.resource.data.amount > 0
+        && request.resource.data.qrImage is string
+        && request.resource.data.qrImage.size() < 200000
+        && request.resource.data.qrImage.matches(
+          '^data:image/(png|jpeg);base64,[A-Za-z0-9+/]+={0,2}$'
+        );
+    }
+
+    function validAdminSlot(data) {
+      return data is map
+        && data.keys().hasOnly(['uid', 'name', 'email'])
+        && data.keys().hasAll(['uid', 'name', 'email'])
+        && data.uid is string
+        && data.uid.size() > 0
+        && data.uid.size() <= 128
+        && data.name is string
+        && data.name.size() > 0
+        && data.name.size() <= 100
+        && data.email is string
+        && data.email.size() > 0
+        && data.email.size() <= 254;
+    }
+
+    function validAdminSlotControl(data) {
+      return data is map
+        && data.keys().hasOnly(['logId'])
+        && data.keys().hasAll(['logId'])
+        && data.logId is string
+        && data.logId.size() > 0
+        && data.logId.size() <= 128;
+    }
+
+    function sameAdmin3Record(left, right) {
+      return (left == null && right == null)
+        || (validAdminSlot(left)
+          && validAdminSlot(right)
+          && left.uid == right.uid
+          && left.name == right.name
+          && left.email == right.email);
+    }
+
+    function validAdminLogTransition(logData) {
+      return (logData.action == 'add'
+          && logData.oldAdmin3 == null
+          && validAdminSlot(logData.newAdmin3))
+        || (logData.action == 'replace'
+          && validAdminSlot(logData.oldAdmin3)
+          && validAdminSlot(logData.newAdmin3)
+          && logData.oldAdmin3.uid != logData.newAdmin3.uid)
+        || (logData.action == 'update-name'
+          && validAdminSlot(logData.oldAdmin3)
+          && validAdminSlot(logData.newAdmin3)
+          && logData.oldAdmin3.uid == logData.newAdmin3.uid
+          && logData.oldAdmin3.email == logData.newAdmin3.email
+          && logData.oldAdmin3.name != logData.newAdmin3.name)
+        || (logData.action == 'remove'
+          && validAdminSlot(logData.oldAdmin3)
+          && logData.newAdmin3 == null);
+    }
+
+    function validAdminLogCore(logId, logData) {
+      return logData is map
+        && logData.keys().hasOnly([
+          'who', 'action', 'oldAdmin3', 'newAdmin3', 'createdAt'
+        ])
+        && logData.keys().hasAll([
+          'who', 'action', 'oldAdmin3', 'newAdmin3', 'createdAt'
+        ])
+        && logId is string
+        && logId.size() > 0
+        && logId.size() <= 128
+        && logData.who is string
+        && logData.who == request.auth.uid
+        && logData.action is string
+        && logData.createdAt == request.time
+        && validAdminLogTransition(logData);
+    }
+
+    function logMatchesCurrentSlot(logData) {
+      return (exists(thirdSlotPath())
+          && sameAdmin3Record(logData.oldAdmin3, get(thirdSlotPath()).data))
+        || (!exists(thirdSlotPath()) && logData.oldAdmin3 == null);
+    }
+
+    function logMatchesAfterSlot(logData) {
+      return (existsAfter(thirdSlotPath())
+          && sameAdmin3Record(logData.newAdmin3, getAfter(thirdSlotPath()).data))
+        || (!existsAfter(thirdSlotPath()) && logData.newAdmin3 == null);
+    }
+
+    function slotChangeHasLog(oldAdmin3, newAdmin3) {
+      return existsAfter(thirdControlPath())
+        && validAdminSlotControl(getAfter(thirdControlPath()).data)
+        && (!exists(thirdControlPath())
+          || get(thirdControlPath()).data.logId
+            != getAfter(thirdControlPath()).data.logId)
+        && existsAfter(adminLogPath(getAfter(thirdControlPath()).data.logId))
+        && !exists(adminLogPath(getAfter(thirdControlPath()).data.logId))
+        && validAdminLogCore(
+          getAfter(thirdControlPath()).data.logId,
+          getAfter(adminLogPath(getAfter(thirdControlPath()).data.logId)).data
+        )
+        && sameAdmin3Record(
+          getAfter(adminLogPath(getAfter(thirdControlPath()).data.logId)).data.oldAdmin3,
+          oldAdmin3
+        )
+        && sameAdmin3Record(
+          getAfter(adminLogPath(getAfter(thirdControlPath()).data.logId)).data.newAdmin3,
+          newAdmin3
+        );
+    }
+
+    function controlChangeHasLog() {
+      return validAdminSlotControl(request.resource.data)
+        && !exists(adminLogPath(request.resource.data.logId))
+        && existsAfter(adminLogPath(request.resource.data.logId))
+        && validAdminLogCore(
+          request.resource.data.logId,
+          getAfter(adminLogPath(request.resource.data.logId)).data
+        );
+    }
+
+    function validAnnouncement() {
+      return request.resource.data.keys().hasOnly(['title', 'date', 'body', 'createdAt'])
+        && request.resource.data.keys().hasAll(['title', 'date', 'body', 'createdAt'])
+        && request.resource.data.title is string
+        && request.resource.data.date is string
+        && request.resource.data.body is string;
+    }
+
+    match /admins/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
+      allow list: if false;
+      allow create, update, delete: if false;
+    }
+
+    match /adminSlots/{slotId} {
+      allow get: if slotId == 'third'
+        && (mainAdmin()
+          || (signedIn() && request.auth.uid == resource.data.uid));
+      allow list: if false;
+      allow create: if slotId == 'third'
+        && validAdminSlot(request.resource.data)
+        && slotChangeHasLog(null, request.resource.data);
+      allow update: if slotId == 'third'
+        && validAdminSlot(request.resource.data)
+        && slotChangeHasLog(resource.data, request.resource.data);
+      allow delete: if slotId == 'third'
+        && slotChangeHasLog(resource.data, null);
+    }
+
+    match /adminSlotControl/{controlId} {
+      allow create, update: if controlId == 'third'
+        && controlChangeHasLog();
+      allow delete: if false;
+    }
+
+    match /adminLog/{logId} {
+      allow get, list: if mainAdmin();
+      allow create: if recentlyAuthenticatedMainAdmin()
+        && validAdminLogCore(logId, request.resource.data)
+        && existsAfter(thirdControlPath())
+        && getAfter(thirdControlPath()).data.logId == logId
+        && logMatchesCurrentSlot(request.resource.data)
+        && logMatchesAfterSlot(request.resource.data);
+      allow update, delete: if false;
+    }
+
+    match /paymentSettings/{settingsId} {
+      allow get: if settingsId == 'current'
+        && (adminUser()
+          || (signedIn()
+            && exists(/databases/$(database)/documents/families/$(request.auth.uid))));
+      allow list: if false;
+      allow create, update: if settingsId == 'current'
+        && adminUser()
+        && validPaymentSettings();
+      allow delete: if false;
+    }
+
+    match /families/{uid} {
+      allow get: if adminUser() || ownFamily(uid);
+      allow list: if adminUser();
+      allow create, update: if adminUser() && validFamily();
+      allow delete: if adminUser();
+
+      match /payments/{month} {
+        allow get, list: if adminUser() || ownFamily(uid);
+        allow create, update: if adminUser() && validPayment(month);
+        allow delete: if adminUser();
+      }
+
+      match /paymentNotes/{month} {
+        allow get, list: if adminUser();
+        allow create, update: if adminUser() && validPaymentNote(month);
+        allow delete: if adminUser();
+      }
+    }
+
+    match /services/{serviceId} {
+      allow read: if adminUser() || ownFamily(request.auth.uid);
+      allow create, update: if adminUser() && validService();
+      allow delete: if adminUser();
+    }
+
+    match /emergencyNumbers/{numberId} {
+      allow read: if true;
+      allow create, update: if adminUser() && validEmergencyNumber();
+      allow delete: if adminUser();
+    }
+
+    match /announcements/{announcementId} {
+      allow read: if true;
+      allow create, update: if adminUser() && validAnnouncement();
+      allow delete: if adminUser();
+    }
+  }
+}
